@@ -2,9 +2,9 @@ import asyncio
 import base64
 import time
 import json
-import magic
 import os
 import tempfile
+import mimetypes
 from typing import List, Optional, Dict, Any, AsyncGenerator
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +17,10 @@ from app.rag.task_queue import TaskQueue
 from app.rag.sse_models import SSEEvent, SliceResult
 from app.utils.file_handler import get_file_md5_hex_sync
 
+try:
+    import magic  # type: ignore
+except Exception:
+    magic = None
 
 
 ALLOWED_EXTENSIONS = {'.pdf', '.txt', '.md', '.pptx', '.docx'}
@@ -27,6 +31,17 @@ ALLOWED_MIME_TYPES = {
 }
 MAX_FILE_SIZE = 20 * 1024 * 1024
 MAX_FOLDER_SIZE = 200 * 1024 * 1024
+
+
+def _detect_mime_type(content: bytes, filename: str) -> str:
+    """Best-effort MIME detection with graceful fallback on Windows."""
+    if magic is not None:
+        try:
+            return magic.Magic(mime=True).from_buffer(content)
+        except Exception:
+            pass
+    guessed_type, _ = mimetypes.guess_type(filename or "")
+    return guessed_type or "application/octet-stream"
 
 
 @dataclass
@@ -98,8 +113,7 @@ class KnowledgeService:
         content = await file.read()
         await file.seek(0)
 
-        mime = magic.Magic(mime=True)
-        file_type = mime.from_buffer(content)
+        file_type = _detect_mime_type(content, file.filename)
 
         file_extension = os.path.splitext(file.filename)[1].lower()
 
@@ -253,7 +267,6 @@ class KnowledgeService:
             logger.error(f"【SSE上传】文件总大小超过限制，总大小: {total_size / (1024 * 1024):.2f}MB，限制: 200MB")
             return [], [self._yield_size_error_event()], total_files
 
-        mime = magic.Magic(mime=True)
         valid_files = []
         current_index = 1
         failed_count = 0
@@ -261,7 +274,7 @@ class KnowledgeService:
         for file_info in files_content:
             file = file_info['file']
             content = file_info['content']
-            file_type = mime.from_buffer(content)
+            file_type = _detect_mime_type(content, file.filename)
             file_extension = os.path.splitext(file.filename)[1].lower()
 
             if file_type not in ALLOWED_MIME_TYPES and file_extension not in ALLOWED_EXTENSIONS:

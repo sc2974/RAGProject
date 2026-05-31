@@ -1,4 +1,5 @@
 import asyncio
+import os
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import PromptTemplate
 from langsmith import traceable
@@ -8,6 +9,10 @@ from app.rag.reorder_service import reorder_service
 from app.utils.factory import chat_model
 from app.utils.prompt_loader import load_prompt
 from app.core.logger_handler import logger
+
+HYDE_TIMEOUT_SEC = float(os.getenv("RAG_HYDE_TIMEOUT_SEC", "25"))
+RETRIEVE_TIMEOUT_SEC = float(os.getenv("RAG_RETRIEVE_TIMEOUT_SEC", "20"))
+RETRIEVER_INIT_TIMEOUT_SEC = float(os.getenv("RAG_RETRIEVER_INIT_TIMEOUT_SEC", "20"))
 
 
 class RagService:
@@ -42,7 +47,10 @@ class RagService:
                     }
                 })
             
-            self.retriever = await self.vector_store.get_retriever(query, self.user_id)
+            self.retriever = await asyncio.wait_for(
+                self.vector_store.get_retriever(query, self.user_id),
+                timeout=RETRIEVER_INIT_TIMEOUT_SEC
+            )
 
 
     def _init_chain(self):
@@ -67,9 +75,15 @@ class RagService:
                 | self.chat_model
                 | StrOutputParser()
             )
-            hypothetical_doc = await hyde_chain.ainvoke({"query": query})
+            hypothetical_doc = await asyncio.wait_for(
+                hyde_chain.ainvoke({"query": query}),
+                timeout=HYDE_TIMEOUT_SEC
+            )
             logger.info(f"【HyDE】生成的假设性文档:\n{hypothetical_doc}")
             return hypothetical_doc
+        except asyncio.TimeoutError:
+            logger.warning(f"【HyDE】生成假设性文档超时({HYDE_TIMEOUT_SEC}s)，降级使用原始query")
+            return query
         except Exception as e:
             logger.error(f"【HyDE】生成假设性文档失败: {e}")
             return query
@@ -118,7 +132,10 @@ class RagService:
                     "content": "正在向量数据库中检索相关文档..."
                 })
             
-            documents = await self.retriever.ainvoke(hypothetical_doc)
+            documents = await asyncio.wait_for(
+                self.retriever.ainvoke(hypothetical_doc),
+                timeout=RETRIEVE_TIMEOUT_SEC
+            )
             logger.info(f"【HyDE】检索到 {len(documents)} 个相关文档")
             
             if self.thinking_callback:
@@ -140,6 +157,15 @@ class RagService:
                 })
             
             return documents
+        except asyncio.TimeoutError:
+            logger.warning(f"【HyDE】向量检索超时({RETRIEVE_TIMEOUT_SEC}s)，本轮返回空结果")
+            if self.thinking_callback:
+                await self.thinking_callback({
+                    "type": "thinking",
+                    "stage": "retrieval",
+                    "content": f"检索超时({RETRIEVE_TIMEOUT_SEC}s)，已跳过本轮检索"
+                })
+            return []
         except Exception as e:
             logger.error(f"【HyDE】检索文档失败: {e}")
             return []
